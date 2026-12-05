@@ -75,3 +75,15 @@ python -m unittest discover -s tests -v
 ```
 
 本地模拟 HTTP 测试，不访问统计局。真实官网完整下载仍需用户本地验证。
+
+## 下载进度与慢请求排查
+
+下载器逐文件记录 URL、HTTP 状态、缓存命中、重试及队列长度；传输中每约 5 秒（收到数据块时）记录已下载字节和平均速度。普通资源优先，光盘镜像延后至当前年度网页队列结束。仍使用串行限速请求，网络等待期间由 timeout 控制。
+
+建议优先下载分析所需的统计表：
+
+```bash
+tjnj download --region shanghai --years 2025 2024 2023 2022 2021 --no-archive --timeout 15 --retries 1
+```
+
+之后再去掉 --no-archive 补齐镜像；已完成文件自动校验复用。若日志停在 GET attempt，请查看 URL，检查网络或等待超时重试。Ctrl+C 后重跑即可续传已完成文件（单个未完成文件重新下载）。

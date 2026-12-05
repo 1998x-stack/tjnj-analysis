@@ -36,7 +36,7 @@ class Crawler:
         self.args=args; self.session=requests.Session(); self.session.headers.update({'User-Agent':'Shanghai-Yearbook-Research-Archive/1.0','Accept-Encoding':'identity'})
         self.db=sqlite3.connect(self.root/'state.sqlite3')
         self.db.execute('''CREATE TABLE IF NOT EXISTS files(url TEXT PRIMARY KEY, path TEXT, status TEXT, bytes INTEGER, sha256 TEXT, content_type TEXT, final_url TEXT, error TEXT, updated_at TEXT)'''); self.db.commit()
-        self.queue=deque(); self.seen=set(); self.edges={}; self.tables={}; self.catalog=[]; self.excluded=set(); self.optional=set(); self.last_request=0
+        self.queue=deque(); self.archive_queue=deque(); self.seen=set(); self.edges={}; self.tables={}; self.catalog=[]; self.excluded=set(); self.optional=set(); self.last_request=0
     def normalize(self, raw, parent):
         raw=raw.strip().replace('\\','/')
         if not raw or raw.startswith(('#','javascript:','data:','mailto:','tel:')): return None
@@ -70,7 +70,7 @@ class Crawler:
         if optional and u not in self.seen: self.optional.add(u)
         elif not optional: self.optional.discard(u)
         if u not in self.seen:
-            self.seen.add(u); self.queue.append(u)
+            self.seen.add(u); (self.archive_queue if suffix(u) in ARCHIVES else self.queue).append(u)
         return target or u
     def local_path(self,url):
         u=urlsplit(url); parts=PurePosixPath(unquote(u.path)).parts[1:]
@@ -103,13 +103,22 @@ class Crawler:
         tmp=path.with_name(path.name+'.part'); error=''; status='failed'
         for attempt in range(self.args.retries+1):
             try:
+                logging.info("%s GET attempt %d/%d %s",self.year,attempt+1,self.args.retries+1,url)
                 r,final=self.request(url)
                 with r:
                     if r.status_code in (404,410): status='not_found'; raise FileNotFoundError(f'HTTP {r.status_code}')
                     r.raise_for_status(); ct=r.headers.get('Content-Type','').lower(); h=hashlib.sha256(); n=0
+                    size=r.headers.get('Content-Length')
+                    started=last_progress=time.monotonic()
+                    logging.info('%s HTTP %s size=%s %s',self.year,r.status_code,size or 'unknown',url)
                     with tmp.open('wb') as f:
                         for chunk in r.iter_content(128*1024):
-                            if chunk: f.write(chunk); h.update(chunk); n+=len(chunk)
+                            if chunk:
+                                f.write(chunk); h.update(chunk); n+=len(chunk)
+                                tick=time.monotonic()
+                                if tick-last_progress>=5:
+                                    logging.info('%s downloading %.2f MiB / %s at %.2f MiB/s %s',self.year,n/1048576,('%0.2f MiB'%(int(size)/1048576)) if size and size.isdigit() else 'unknown',n/1048576/max(tick-started,0.001),url)
+                                    last_progress=tick
                     if n==0: raise ValueError('empty response')
                     size=r.headers.get('Content-Length')
                     if size and not r.headers.get('Content-Encoding') and n!=int(size): raise ValueError('incomplete response')
@@ -124,6 +133,7 @@ class Crawler:
                     os.replace(tmp,path); self.record(url,path,'ok',n,h.hexdigest(),ct,final); return path,ct,final,False
             except (requests.RequestException,OSError,ValueError,RuntimeError) as e:
                 error=str(e); tmp.unlink(missing_ok=True)
+                logging.warning('%s attempt %d/%d failed: %s — %s',self.year,attempt+1,self.args.retries+1,url,error)
                 if isinstance(e,FileNotFoundError): break
                 if isinstance(e,requests.HTTPError) and e.response is not None and e.response.status_code in (401,403): break
                 if attempt<self.args.retries:
@@ -131,7 +141,9 @@ class Crawler:
                     if isinstance(e,requests.HTTPError) and e.response is not None:
                         try: retry_after=float(e.response.headers.get('Retry-After',0))
                         except ValueError: pass
-                    time.sleep(max(retry_after,min(30,2**attempt)))
+                    pause=max(retry_after,min(30,2**attempt))
+                    logging.info('%s retry in %.1fs: %s',self.year,pause,url)
+                    time.sleep(pause)
         self.record(url,path,status,error=error); return None,'',url,False
     def parse(self,url,path,ctype,final):
         ext=suffix(url)
@@ -198,16 +210,17 @@ class Crawler:
         return 'unresolved',''
     def run(self):
         self.add(self.entry,self.entry); count=0; cached=0; ok=0; failed=[]
-        while self.queue:
+        while self.queue or self.archive_queue:
             if self.args.limit and count>=self.args.limit: break
-            u=self.queue.popleft(); count+=1
+            u=(self.queue if self.queue else self.archive_queue).popleft(); count+=1
+            logging.info('%s [%d done, %d web, %d archives pending] %s',self.year,count-1,len(self.queue),len(self.archive_queue),u)
             path,ctype,final,hit=self.fetch(u)
             if path:
                 ok+=1; cached+=hit; self.parse(u,path,ctype,final)
             else:
                 failed.append(u)
                 self.probe_table(u)
-            if count%25==0 or u==self.entry: logging.info('%s: %s processed, %s OK (%s cached), %s queued',self.year,count,ok,cached,len(self.queue))
+            logging.info('%s: %s processed, %s OK (%s cached), %s web + %s archives queued; %s',self.year,count,ok,cached,len(self.queue),len(self.archive_queue),'CACHED' if hit else 'OK' if path else 'FAILED')
         cols=['url','path','status','bytes','sha256','content_type','final_url','error','updated_at']
         rows=self.db.execute('SELECT '+','.join(cols)+' FROM files ORDER BY url').fetchall(); write_csv(self.root/'manifest.csv',cols,rows)
         write_csv(self.root/'failures.csv',cols,[r for r in rows if r[2]!='ok' and r[0] in self.seen and r[0] not in self.optional])
@@ -216,8 +229,8 @@ class Crawler:
         write_csv(self.root/'catalog.csv',['title','target_url','original_href','coverage','data_url'],catalog)
         unresolved=sum(r[3]=='unresolved' for r in catalog); required_failed=[u for u in failed if u not in self.optional]
         entry_ok=self.entry not in failed and count>0
-        status='ENTRY_UNAVAILABLE' if not entry_ok else 'PARTIAL' if required_failed or unresolved or self.queue or not catalog else 'LINKED_CRAWL_OK'
-        summary=dict(year=self.year,status=status,processed=count,successful=ok,cached=cached,failed=len(required_failed),optional_probe_failures=len(failed)-len(required_failed),catalog_tables=len(catalog),unresolved_tables=unresolved,pending=len(self.queue),checked_at=now(),scope='reachable linked resources; coverage is heuristic, not a server inventory')
+        status='ENTRY_UNAVAILABLE' if not entry_ok else 'PARTIAL' if required_failed or unresolved or self.queue or self.archive_queue or not catalog else 'LINKED_CRAWL_OK'
+        summary=dict(year=self.year,status=status,processed=count,successful=ok,cached=cached,failed=len(required_failed),optional_probe_failures=len(failed)-len(required_failed),catalog_tables=len(catalog),unresolved_tables=unresolved,pending=len(self.queue)+len(self.archive_queue),pending_archives=len(self.archive_queue),checked_at=now(),scope='reachable linked resources; coverage is heuristic, not a server inventory')
         (self.root/'summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding='utf-8'); self.db.close(); self.session.close(); return summary
 
 def main():

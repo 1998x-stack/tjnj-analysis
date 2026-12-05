@@ -84,3 +84,21 @@ class TestDownloader(unittest.TestCase):
             s = Crawler(2025, d, self.args(no_archive=True), self.base).run()
             self.assertEqual(s['status'], 'LINKED_CRAWL_OK')
             self.assertFalse((Path(d) / '2025/raw/tjnj/2025tjnj/bundle.zip').exists())
+
+    def test_archive_is_deferred(self):
+        with tempfile.TemporaryDirectory() as d:
+            crawler = Crawler(2025, d, self.args(), self.base)
+            order = []
+            fetch = crawler.fetch
+
+            def track(url):
+                order.append(url)
+                return fetch(url)
+
+            crawler.fetch = track
+            with self.assertLogs(level="INFO") as logs:
+                summary = crawler.run()
+            self.assertEqual(summary["status"], "LINKED_CRAWL_OK")
+            self.assertTrue(order[-1].endswith("bundle.zip"))
+            self.assertTrue(any("GET attempt" in line for line in logs.output))
+            self.assertTrue(any("archives queued" in line for line in logs.output))
